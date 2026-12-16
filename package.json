@@ -132,7 +132,6 @@
     ]
   },
   "optionalDependencies": {
-    "@ast-grep/napi-linux-x64-gnu": "0.34.1",
     "@rollup/rollup-linux-x64-gnu": "^4.34.9"
   }
 }

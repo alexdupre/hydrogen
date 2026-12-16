@@ -1,10 +1,12 @@
 import {afterEach, expect, it, vi} from 'vitest';
 import * as cliFs from '@shopify/cli-kit/node/fs';
+import {initializeGitRepository} from '@shopify/cli-kit/node/git';
 import {installNodeModules} from '@shopify/cli-kit/node/node-package-manager';
 import {captureJsonOutput} from '../../../../tests/output.js';
 import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {migrateViteImports} from '../../../lib/setups/vite.js';
 import {executeSetupVite, runSetupVite} from './vite.js';
 
 vi.mock('@shopify/cli-kit/node/fs', async (original) => ({
@@ -83,6 +85,127 @@ async function classicProject(run: (directory: string) => Promise<void>) {
     await rm(directory, {recursive: true, force: true});
   }
 }
+
+it('migrates root and nested route styles and removes LiveReload', async () => {
+  await classicProject(async (directory) => {
+    const root = join(directory, 'app/root.jsx');
+    const route = join(directory, 'app/routes/account/index.jsx');
+    await mkdir(join(directory, 'app/routes/account'));
+    await writeFile(
+      root,
+      `import {Links, LiveReload, Scripts} from '@remix-run/react';
+      import styles from './root.css';
+      export default function App() { return <><Links /><LiveReload /><LiveReload></LiveReload><Scripts /></>; }`,
+    );
+    await writeFile(
+      route,
+      `import './one.css';\nimport './two.css';\nimport './three.module.css';\nimport './four.css?url';`,
+    );
+    await captureJsonOutput(() => runSetupVite({directory}));
+    const result = await readFile(root, 'utf8');
+    expect(result).not.toContain('LiveReload');
+    expect(result).toContain('Links, Scripts');
+    expect(result).toContain('./root.css?url');
+    expect(await readFile(route, 'utf8')).toBe(
+      `import './one.css?url';\nimport './two.css?url';\nimport './three.module.css';\nimport './four.css?url';`,
+    );
+  });
+});
+
+it('migrates JavaScript modules but skips ignored and TypeScript routes', async () => {
+  await classicProject(async (directory) => {
+    await initializeGitRepository(directory);
+    await writeFile(join(directory, '.gitignore'), 'app/routes/ignored.jsx\n');
+    const routes = join(directory, 'app/routes');
+    const input = `import './style.css';`;
+    const changed = ['a.js', 'b.cjs', 'c.mjs'];
+    const untouched = ['ignored.jsx', 'd.ts', 'e.tsx'];
+    for (const file of [...changed, ...untouched]) {
+      await writeFile(join(routes, file), input);
+    }
+    await captureJsonOutput(() => runSetupVite({directory}));
+    for (const file of changed) {
+      expect(await readFile(join(routes, file), 'utf8')).toBe(
+        `import './style.css?url';`,
+      );
+    }
+    for (const file of untouched) {
+      expect(await readFile(join(routes, file), 'utf8')).toBe(input);
+    }
+  });
+});
+
+it('only migrates TSX routes for a TypeScript app', async () => {
+  await classicProject(async (directory) => {
+    await writeFile(
+      join(directory, 'remix.config.js'),
+      'module.exports = {server: "server.ts"};',
+    );
+    await writeFile(join(directory, 'server.ts'), 'export default {};');
+    await writeFile(
+      join(directory, 'app/root.tsx'),
+      'export default function App() { return <div />; }',
+    );
+    const routes = join(directory, 'app/routes');
+    const input = `import './style.css';`;
+    for (const file of ['a.tsx', 'b.jsx', 'c.ts']) {
+      await writeFile(join(routes, file), input);
+    }
+    await captureJsonOutput(() => runSetupVite({directory}));
+    expect(await readFile(join(routes, 'a.tsx'), 'utf8')).toBe(
+      `import './style.css?url';`,
+    );
+    expect(await readFile(join(routes, 'b.jsx'), 'utf8')).toBe(input);
+    expect(await readFile(join(routes, 'c.ts'), 'utf8')).toBe(input);
+  });
+});
+
+it('removes aliased Remix LiveReload but preserves unrelated components', async () => {
+  await classicProject(async (directory) => {
+    const root = join(directory, 'app/root.jsx');
+    await writeFile(
+      root,
+      `import {Links, LiveReload as Reload,} from '@remix-run/react';
+      import {LiveReload} from './custom';
+      export default function App() { return <><Links /><Reload /><LiveReload /></>; }`,
+    );
+    await captureJsonOutput(() => runSetupVite({directory}));
+    const result = await readFile(root, 'utf8');
+    expect(result).not.toContain('as Reload');
+    expect(result).not.toContain('<Reload');
+    expect(result).toContain('import {LiveReload}');
+    expect(result).toContain('<LiveReload />');
+  });
+});
+
+it('removes the sole LiveReload import, standalone JSX and cssBundleHref', () => {
+  const input = `import {LiveReload} from '@remix-run/react';
+import {cssBundleHref} from '@remix-run/css-bundle';
+export const links = () => [...(cssBundleHref ? [{href: cssBundleHref}] : []),];
+export default function App() { return <LiveReload />; }`;
+  const result = migrateViteImports('root.jsx', input, true);
+  expect(result).not.toContain('@remix-run');
+  expect(result).not.toContain('cssBundleHref');
+  expect(result).toContain('return null;');
+});
+
+it('preserves a default import when removing LiveReload', () => {
+  const result = migrateViteImports(
+    'root.jsx',
+    `import Remix, {LiveReload} from '@remix-run/react';`,
+    true,
+  );
+  expect(result).toBe(`import Remix from '@remix-run/react';`);
+});
+
+it('does not rewrite unaffected roots or routes', () => {
+  expect(
+    migrateViteImports('root.tsx', 'export default () => <div/>', true),
+  ).toBeUndefined();
+  expect(
+    migrateViteImports('route.jsx', 'export default () => null', false),
+  ).toBeUndefined();
+});
 
 it('migrates a classic project with missing optional files', async () => {
   await classicProject(async (directory) => {

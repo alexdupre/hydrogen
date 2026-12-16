@@ -36,6 +36,34 @@ const checkTypes = (content: string) => {
 };
 
 describe('i18n replacers', () => {
+  it.each([
+    ['req: Request', "i18n: {country: 'CA'}"],
+    ['{request: req}: Args', 'i18n'],
+  ])(
+    'uses the Hydrogen import alias and request parameter %s',
+    async (parameter, option) => {
+      await inTemporaryDirectory(async (rootDirectory) => {
+        const filepath = joinPath(rootDirectory, 'context.ts');
+        await writeFile(
+          filepath,
+          `import {createHydrogenContext as create} from '@shopify/hydrogen';
+        export function createAppLoadContext(${parameter}) {
+          return create({request: req, ${option}});
+        }`,
+        );
+        await replaceContextI18n(
+          {rootDirectory, contextCreate: 'context.ts'},
+          {},
+          await getAssetsDir('i18n', 'domains.ts'),
+        );
+        const result = await readFile(filepath);
+        expect(result).toContain('i18n: getLocaleFromRequest(req)');
+        expect(result).not.toContain('country:');
+        expect(result).not.toMatch(/\bi18n\s*,/);
+      });
+    },
+  );
+
   it('adds i18n function call to context create file', async () => {
     await inTemporaryDirectory(async (tmpDir) => {
       const skeletonContextFilePath = joinPath(

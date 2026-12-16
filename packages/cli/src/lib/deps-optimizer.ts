@@ -1,9 +1,7 @@
 import {AbortError, BugError} from '@shopify/cli-kit/node/error';
-import {extname} from '@shopify/cli-kit/node/path';
 import {renderFatalError} from '@shopify/cli-kit/node/ui';
 import colors from '@shopify/cli-kit/node/colors';
 import {type FormatOptions} from './format-code.js';
-import {importLangAstGrep} from './ast.js';
 import {replaceFileContent} from './file.js';
 import {outputInfo} from '@shopify/cli-kit/node/output';
 
@@ -91,52 +89,26 @@ export function createEntryPointErrorHandler({
   };
 }
 
-// AST-Grep rule for finding`ssr.optimizeDeps.include: []` in Vite config
-const ssrOptimizeDepsIncludeRule = {
-  rule: {
-    pattern: '[$$$]',
-    inside: {
-      kind: 'pair',
-      stopBy: 'end' as const,
-      has: {
-        field: 'key',
-        regex: 'include',
-        stopBy: 'end' as const,
-      },
-      inside: {
-        kind: 'pair',
-        stopBy: 'end' as const,
-        has: {
-          field: 'key',
-          regex: 'optimizeDeps',
-          stopBy: 'end' as const,
-        },
-        inside: {
-          kind: 'pair',
-          stopBy: 'end' as const,
-          has: {
-            field: 'key',
-            regex: 'ssr',
-            stopBy: 'end' as const,
-          },
-        },
-      },
-    },
-  },
-};
-
 export async function addToViteOptimizeDeps(
   dependency: string,
   configFile: string,
   formatOptions: FormatOptions,
   errorStack: string,
 ) {
-  const ext = extname(configFile).replace(/^\.m?/, '') as 'ts' | 'js';
-  const astGrep = await importLangAstGrep(ext);
+  const {ts, parse, getProperty, findNode, applyEdits} =
+    await import('./ast.js');
 
   await replaceFileContent(configFile, formatOptions, (content) => {
-    const root = astGrep.parse(content).root();
-    const node = root.find(ssrOptimizeDepsIncludeRule);
+    const root = parse(configFile, content);
+    const node = findNode(root, (candidate) => {
+      if (!ts.isObjectLiteralExpression(candidate)) return;
+      const ssr = getProperty(candidate, 'ssr');
+      if (!ssr || !ts.isObjectLiteralExpression(ssr)) return;
+      const optimizeDeps = getProperty(ssr, 'optimizeDeps');
+      if (!optimizeDeps || !ts.isObjectLiteralExpression(optimizeDeps)) return;
+      const include = getProperty(optimizeDeps, 'include');
+      if (include && ts.isArrayLiteralExpression(include)) return include;
+    });
 
     if (!node) {
       throw new AbortError(
@@ -148,12 +120,10 @@ export async function addToViteOptimizeDeps(
       );
     }
 
-    const isAlreadyAdded = !!node.find({
-      rule: {
-        kind: 'string_fragment',
-        regex: `^${dependency}$`,
-      },
-    });
+    const isAlreadyAdded = node.elements.some(
+      (element) =>
+        ts.isStringLiteralLike(element) && element.text === dependency,
+    );
 
     if (isAlreadyAdded) {
       // The dependency is already included in the Vite config
@@ -173,12 +143,8 @@ export async function addToViteOptimizeDeps(
       throw error;
     }
 
-    const {start} = node.range();
-
-    return (
-      content.slice(0, start.index + 1) +
-      `'${dependency}',` +
-      content.slice(start.index + 1)
-    );
+    return applyEdits(content, [
+      {start: node.getStart() + 1, text: `${JSON.stringify(dependency)},`},
+    ]);
   });
 }

@@ -6,6 +6,7 @@ import Command from '../../../lib/hydrogen-command.js';
 import {renderSuccess, renderTasks} from '@shopify/cli-kit/node/ui';
 import {
   fileExists,
+  glob,
   moveFile,
   readFile,
   removeFile,
@@ -19,13 +20,20 @@ import {
 import {commonFlags, flagsToCamelObject} from '../../../lib/flags.js';
 import {getRawRemixConfig} from '../../../lib/remix-config.js';
 import {mergePackageJson, replaceFileContent} from '../../../lib/file.js';
-import {importLangAstGrep} from '../../../lib/ast.js';
 import {getAssetsDir} from '../../../lib/build.js';
-import {formatCode, getCodeFormatOptions} from '../../../lib/format-code.js';
+import {
+  formatCode,
+  getCodeFormatOptions,
+  type FormatOptions,
+} from '../../../lib/format-code.js';
 import {hasViteConfig} from '../../../lib/vite-config.js';
 import {AbortError} from '@shopify/cli-kit/node/error';
 import {outputNewline} from '@shopify/cli-kit/node/output';
 import {createRequire} from 'node:module';
+import {
+  checkIfIgnoredInGitRepository,
+  insideGitDirectory,
+} from '@shopify/cli-kit/node/git';
 
 export default class SetupVite extends Command {
   static get jsonOutputSchema(): typeof setupViteJsonOutputSchema {
@@ -273,141 +281,11 @@ export async function executeSetupVite({directory}: {directory: string}) {
         ),
     ),
 
-    // Adjust CSS imports in the project routes:
-    importLangAstGrep(fileExt).then(async (astGrep) => {
-      const appDirectory = resolvePath(
-        directory,
-        rawRemixConfig.appDirectory ?? 'app',
-      );
-
-      const rootFilepath = joinPath(appDirectory, 'root.' + fileExt);
-
-      // Add ?url to all CSS imports:
-      await new Promise(async (resolve, reject) => {
-        const fileNumber = await astGrep.findInFiles(
-          {
-            paths: [rootFilepath, joinPath(appDirectory, 'routes')],
-            matcher: {
-              rule: {
-                kind: 'string_fragment',
-                regex: '\\.css$',
-                inside: {
-                  kind: 'import_statement',
-                  stopBy: 'end',
-                },
-              },
-            },
-          },
-          async (err, nodes) => {
-            if (err) reject(err);
-            const nodeMap = {} as Record<
-              string,
-              {content: string; positions: number[]}
-            >;
-
-            nodes.forEach((node) => {
-              if (node.text().endsWith('.module.css')) {
-                // Skip for CSS modules
-                return;
-              }
-
-              const filename = node.getRoot().filename();
-              const content = node.getRoot().root().text();
-              const position = node.range().end.index;
-
-              const tmp = nodeMap[filename] || {content, positions: []};
-              tmp.positions.push(position);
-              nodeMap[filename] = tmp;
-            });
-
-            await Promise.all(
-              Object.entries(nodeMap).flatMap(
-                ([filename, {content, positions}]) => {
-                  // Start from the end to avoid moving character indexes:
-                  positions.reverse();
-
-                  for (const position of positions) {
-                    content =
-                      content.slice(0, position) +
-                      '?url' +
-                      content.slice(position);
-                  }
-
-                  return writeFile(filename, content);
-                },
-              ),
-            );
-
-            resolve(null);
-          },
-        );
-
-        if (fileNumber === 0) resolve(null);
-      });
-
-      // Remove the deprecated LiveReload and cssBundleHref:
-      await replaceFileContent(rootFilepath, formatOptions, (content) => {
-        const root = astGrep.parse(content).root();
-        const liveReloadRegex = 'LiveReload';
-        const hasLiveReloadRule = {
-          kind: 'identifier',
-          regex: liveReloadRegex,
-        };
-
-        const liveReloadImport = root.find({
-          rule: {
-            kind: 'import_specifier',
-            regex: liveReloadRegex,
-            inside: {
-              kind: 'import_statement',
-              stopBy: 'end',
-            },
-          },
-        });
-
-        const liveReloadElements = root.findAll({
-          rule: {
-            any: [
-              {
-                kind: 'jsx_self_closing_element',
-                has: hasLiveReloadRule,
-              },
-              {
-                kind: 'jsx_element',
-                has: {
-                  kind: 'jsx_opening_element',
-                  has: hasLiveReloadRule,
-                },
-              },
-            ],
-          },
-        });
-
-        for (const node of [
-          // From bottom to top
-          ...liveReloadElements.reverse(),
-          liveReloadImport,
-        ]) {
-          if (!node) continue;
-
-          const {start, end} = node.range();
-          content = content.slice(0, start.index) + content.slice(end.index);
-        }
-
-        return (
-          content
-            // Remove the trailing comma from the import statement:
-            .replace(/,\s*,/g, ',')
-            // Remove cssBundleHref import
-            .replace(
-              /import\s+{\s+cssBundleHref\s+}\s+from\s+['"]@remix-run\/css-bundle['"];?\n/,
-              '',
-            )
-            // Remove cssBundleHref usage
-            .replace(/\.\.\.\(\s*cssBundleHref[^)]+\),?/, '')
-        );
-      });
-    }),
+    migrateAppFiles(
+      resolvePath(directory, rawRemixConfig.appDirectory ?? 'app'),
+      fileExt,
+      formatOptions,
+    ),
   ]);
 
   await renderTasks([
@@ -484,4 +362,35 @@ export function presentSetupVite(
     )
   )
     renderSetupVite(result);
+}
+
+async function migrateAppFiles(
+  appDirectory: string,
+  fileExt: 'jsx' | 'tsx',
+  formatOptions: FormatOptions,
+) {
+  const {migrateViteImports} = await import('../../../lib/setups/vite.js');
+  const rootFilepath = joinPath(appDirectory, 'root.' + fileExt);
+  const pattern = fileExt === 'tsx' ? '*.tsx' : '*.{js,jsx,mjs,cjs}';
+  const routes = await glob(`routes/**/${pattern}`, {
+    cwd: appDirectory,
+    absolute: true,
+    followSymbolicLinks: false,
+    ignore: ['**/node_modules/**'],
+  });
+  const ignored = new Set(
+    routes.length > 0 && (await insideGitDirectory(appDirectory))
+      ? await checkIfIgnoredInGitRepository(appDirectory, routes)
+      : [],
+  );
+
+  for (const filepath of [rootFilepath, ...routes]) {
+    if (ignored.has(filepath)) continue;
+    const isRoot = filepath === rootFilepath;
+    await replaceFileContent(
+      filepath,
+      isRoot ? formatOptions : false,
+      (content) => migrateViteImports(filepath, content, isRoot),
+    );
+  }
 }

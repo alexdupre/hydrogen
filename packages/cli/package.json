@@ -39,7 +39,6 @@
     "vitest": "^3.2.4"
   },
   "dependencies": {
-    "@ast-grep/napi": "0.34.1",
     "@oclif/core": "4.8.3",
     "@shopify/cli-kit": "5.0.0",
     "@shopify/oxygen-cli": "6.0.1",

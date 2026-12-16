@@ -10,7 +10,6 @@ import {fileExists, copyFile, readFile} from '@shopify/cli-kit/node/fs';
 import {findFileWithExtension, replaceFileContent} from '../../file.js';
 import type {FormatOptions} from '../../format-code.js';
 import type {I18nSetupConfig} from './index.js';
-import {importLangAstGrep} from '../../ast.js';
 import {transpileFile} from '../../transpile/index.js';
 
 /**
@@ -25,7 +24,7 @@ export async function replaceContextI18n(
   i18nStrategyFilePath: string,
 ) {
   const createContextMethodName = 'createAppLoadContext';
-  const {filepath, astType} = await findContextCreateFile({
+  const filepath = await findContextCreateFile({
     rootDirectory,
     contextCreate,
   });
@@ -39,32 +38,27 @@ export async function replaceContextI18n(
   );
 
   await replaceFileContent(filepath, formatConfig, async (content) => {
-    const astGrep = await importLangAstGrep(astType);
-    const root = astGrep.parse(content).root();
-
-    // -- Find all the places that need replacement in the context create file
-
-    // Build i18n function call using request name (1st parameter of the `createAppLoadContext` function)
-    // and i18n function name from i18nStrategyFilePath file content
-    const requestIdentifier = root.find({
-      rule: {
-        kind: 'identifier',
-        inside: {
-          kind: 'formal_parameters',
-          stopBy: 'end',
-          inside: {
-            kind: 'function_declaration',
-            stopBy: 'end',
-            has: {
-              kind: 'identifier',
-              regex: `^${createContextMethodName}$`,
-            },
-          },
-        },
-      },
+    const {ts, parse, findNode, findNamedImport, getProperty, applyEdits} =
+      await import('../../ast.js');
+    const root = parse(filepath, content);
+    const imports = root.statements.filter(ts.isImportDeclaration);
+    const parameter = findNode(root, (node) => {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name?.text === createContextMethodName
+      ) {
+        const name = node.parameters[0]?.name;
+        if (name && ts.isObjectBindingPattern(name)) {
+          return name.elements.find(({propertyName, name}) => {
+            const key = propertyName ?? name;
+            return ts.isIdentifier(key) && key.text === 'request';
+          })?.name;
+        }
+        return name;
+      }
     });
-
-    const requestIdentifierName = requestIdentifier?.text() ?? 'request';
+    const requestIdentifierName =
+      parameter && ts.isIdentifier(parameter) ? parameter.text : 'request';
     const i18nFunctionName = localeExtractImpl.match(
       /^(export )?function (\w+)/m,
     )?.[2];
@@ -78,34 +72,11 @@ export async function replaceContextI18n(
     const hydrogenImportPath = '@shopify/hydrogen';
     const hydrogenImportName = 'createHydrogenContext';
 
-    // -- Replace content in reversed order (bottom => top) to avoid changing string indexes
-
-    // 1. Replace i18n option in createHydrogenContext() with i18n function call
-
-    // Find the import statement for Hydrogen
-    const importSpecifier = root.find({
-      rule: {
-        kind: 'import_specifier',
-        inside: {
-          kind: 'import_statement',
-          stopBy: 'end',
-          has: {
-            kind: 'string_fragment',
-            stopBy: 'end',
-            regex: `^${hydrogenImportPath}$`,
-          },
-        },
-        has: {
-          kind: 'identifier',
-          regex: `^${hydrogenImportName}`, // could be appended with " as ..."
-        },
-      },
-    });
-
-    let [importName, importAlias] =
-      importSpecifier?.text().split(/\s+as\s+/) || [];
-
-    importName = importAlias ?? importName;
+    const importName = findNamedImport(
+      root,
+      hydrogenImportPath,
+      hydrogenImportName,
+    )?.name.text;
 
     if (!importName) {
       throw new AbortError(
@@ -115,20 +86,14 @@ export async function replaceContextI18n(
     }
 
     // Find the argument of the Hydrogen client instantiation
-    const argumentObject = root.find({
-      rule: {
-        kind: 'object',
-        inside: {
-          kind: 'arguments',
-          inside: {
-            kind: 'call_expression',
-            has: {
-              kind: 'identifier',
-              regex: importName,
-            },
-          },
-        },
-      },
+    const argumentObject = findNode(root, (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === importName
+      ) {
+        return node.arguments.find(ts.isObjectLiteralExpression);
+      }
     });
 
     if (!argumentObject) {
@@ -138,45 +103,24 @@ export async function replaceContextI18n(
       );
     }
 
-    const i18nProperty = argumentObject.find({
-      rule: {
-        kind: 'property_identifier',
-        regex: '^i18n$',
-      },
-    });
+    const i18nValue =
+      getProperty(argumentObject, 'i18n') ??
+      argumentObject.properties.find(
+        (property) =>
+          ts.isShorthandPropertyAssignment(property) &&
+          property.name.text === 'i18n',
+      );
 
-    // [property, :, value]
-    const i18nValue = i18nProperty?.next()?.next();
-
-    // Has default or existing property
-    if (i18nValue) {
-      if (i18nValue.text().includes(i18nFunctionName)) {
-        throw new AbortError(
-          'An i18n strategy is already set up.',
-          `Remove the existing i18n property in the ${importName}({...}) call to set up a new one.`,
-        );
-      }
-
-      const {start, end} = i18nValue.range();
-      content =
-        content.slice(0, start.index) +
-        i18nFunctionCall +
-        content.slice(end.index);
-    } else {
-      const {end} = argumentObject.range();
-      const firstPart = content.slice(0, end.index - 1);
-      content =
-        firstPart +
-        ((/,\s*$/.test(firstPart) ? '' : ',') + `i18n: ${i18nFunctionCall}`) +
-        content.slice(end.index - 1);
+    if (i18nValue?.getText().includes(i18nFunctionName)) {
+      throw new AbortError(
+        'An i18n strategy is already set up.',
+        `Remove the existing i18n property in the ${importName}({...}) call to set up a new one.`,
+      );
     }
 
-    // 2. Add i18n file import
-    const lastImport = root.findAll({rule: {kind: 'import_statement'}}).pop();
-    const lastImportRange = lastImport?.range() ?? {
-      end: {index: 0},
-    };
-
+    const {properties} = argumentObject;
+    const separator =
+      properties.length && !properties.hasTrailingComma ? ',' : '';
     const i18nFunctionImport = joinPath(
       '~',
       relativePath(
@@ -185,12 +129,24 @@ export async function replaceContextI18n(
       ),
     );
 
-    content =
-      content.slice(0, lastImportRange.end.index) +
-      `import {getLocaleFromRequest} from "${i18nFunctionImport}";` +
-      content.slice(lastImportRange.end.index);
-
-    return content;
+    return applyEdits(content, [
+      i18nValue
+        ? {
+            start: i18nValue.getStart(),
+            end: i18nValue.end,
+            text: ts.isShorthandPropertyAssignment(i18nValue)
+              ? `i18n: ${i18nFunctionCall}`
+              : i18nFunctionCall,
+          }
+        : {
+            start: argumentObject.end - 1,
+            text: `${separator}i18n: ${i18nFunctionCall}`,
+          },
+      {
+        start: imports.pop()?.end ?? 0,
+        text: `\nimport {${i18nFunctionName}} from "${i18nFunctionImport}";`,
+      },
+    ]);
   });
 }
 
@@ -239,17 +195,13 @@ async function findContextCreateFile({
   rootDirectory,
   contextCreate = joinPath('app', 'lib', 'context.ts'),
 }: I18nSetupConfig) {
-  const match = contextCreate.match(/\.([jt]sx?)$/)?.[1] as
-    | 'ts'
-    | 'tsx'
-    | 'js'
-    | 'jsx'
-    | undefined;
+  if (/\.[jt]sx?$/.test(contextCreate))
+    return resolvePath(rootDirectory, contextCreate);
 
-  const {filepath, astType} = match
-    ? {filepath: resolvePath(rootDirectory, contextCreate), astType: match}
-    : await findFileWithExtension(rootDirectory, joinPath(contextCreate));
-
+  const {filepath, astType} = await findFileWithExtension(
+    rootDirectory,
+    contextCreate,
+  );
   if (!filepath || !astType) {
     throw new AbortError(
       `Could not find a context create file at ${resolvePath(
@@ -259,5 +211,5 @@ async function findContextCreateFile({
     );
   }
 
-  return {filepath, astType};
+  return filepath;
 }

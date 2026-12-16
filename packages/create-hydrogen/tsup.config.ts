@@ -18,7 +18,6 @@ export default defineConfig({
   // -- Bundle:
   bundle: true,
   external: [
-    '@ast-grep/napi', // Required binary
     'react-devtools-core', // Not used but breaks the build otherwise
   ],
   // Needed for some CJS dependencies:
